@@ -1,0 +1,5 @@
+# /etc/caddy/Caddyfile  - automatic Let's Encrypt certificates.
+# Needs a DNS A record for the domain and ports 80/443 open in the EC2 security group.
+accounts.example.com {
+	reverse_proxy 127.0.0.1:8080
+}
