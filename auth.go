@@ -9,7 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/mail"
+	"net/url"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -17,26 +18,21 @@ import (
 const (
 	minPassword = 10
 	maxPassword = 1024
-	regTokenTTL = 15 * time.Minute
+	regTTL      = 15 * time.Minute
+	loginTTL    = 5 * time.Minute
 )
 
-var errInvalidCreds = errf(401, "invalid_credentials", "Invalid email or password.")
+var (
+	errInvalidCreds = errf(401, "invalid_credentials", "Invalid username or password.")
+	usernameRe      = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{2,31}$`)
+)
 
 // ---------- validation helpers ----------
 
-func normalizeEmail(s string) (string, error) {
+func normalizeUsername(s string) (string, error) {
 	s = strings.ToLower(strings.TrimSpace(s))
-	bad := errf(400, "invalid_email", "Please provide a valid email address.")
-	if s == "" || len(s) > 254 {
-		return "", bad
-	}
-	addr, err := mail.ParseAddress(s)
-	if err != nil || addr.Address != s {
-		return "", bad
-	}
-	at := strings.LastIndex(s, "@")
-	if at < 1 || !strings.Contains(s[at+1:], ".") {
-		return "", bad
+	if !usernameRe.MatchString(s) {
+		return "", errf(400, "invalid_username", "Username must be 3-32 characters: letters, digits, '.', '_' or '-', starting with a letter or digit.")
 	}
 	return s, nil
 }
@@ -101,135 +97,16 @@ func (v *Vault) validate() error {
 	return nil
 }
 
-// ---------- OTP challenges ----------
+// ---------- registration: username + password + confirm, then prove the authenticator works ----------
 
-type challenge struct{ Email, UserID string }
-
-func (a *App) recentChallenges(email, purpose string, since int64) (n int, err error) {
-	err = a.db.QueryRow(`SELECT COUNT(*) FROM challenges WHERE email=? AND purpose=? AND created_at>?`, email, purpose, since).Scan(&n)
-	return
-}
-
-func (a *App) newChallenge(purpose, email, userID string) (id, code string, err error) {
-	id, code = randToken(18), newOTP()
-	var uid any
-	if userID != "" {
-		uid = userID
-	}
-	_, err = a.db.Exec(`INSERT INTO challenges(id,purpose,email,user_id,code_hash,expires_at,created_at) VALUES(?,?,?,?,?,?,?)`,
-		id, purpose, email, uid, a.otpHash(id, code), now()+int64(a.cfg.OTPTTL.Seconds()), now())
-	return
-}
-
-// checkOTP counts the attempt atomically *before* comparing, so concurrent guesses
-// cannot exceed the attempt limit.
-func (a *App) checkOTP(id, purpose, code string) (*challenge, error) {
-	if len(id) < 10 || len(id) > 100 || len(code) != 6 {
-		return nil, errInvalidOTP
-	}
-	res, err := a.db.Exec(`UPDATE challenges SET attempts=attempts+1
-		WHERE id=? AND purpose=? AND consumed=0 AND verified_at IS NULL AND expires_at>? AND attempts<?`,
-		id, purpose, now(), a.cfg.OTPMaxAttempts)
-	if err != nil {
-		return nil, err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return nil, errInvalidOTP
-	}
-	var c challenge
-	var uid sql.NullString
-	var hash string
-	if err := a.db.QueryRow(`SELECT email,user_id,code_hash FROM challenges WHERE id=?`, id).Scan(&c.Email, &uid, &hash); err != nil {
-		return nil, errInvalidOTP
-	}
-	c.UserID = uid.String
-	if subtle.ConstantTimeCompare([]byte(hash), []byte(a.otpHash(id, code))) != 1 {
-		return nil, errInvalidOTP
-	}
-	return &c, nil
-}
-
-// ---------- registration ----------
-
+// registerStart validates everything and returns a fresh TOTP secret. Nothing is created
+// in `users` until registerComplete proves the user's authenticator app produces valid codes.
 func (a *App) registerStart(w http.ResponseWriter, r *http.Request) error {
 	if !a.cfg.RegistrationOpen {
 		return errf(403, "registration_closed", "Registration is disabled on this server.")
 	}
 	var in struct {
-		Email string `json:"email"`
-	}
-	if err := decode(w, r, &in); err != nil {
-		return err
-	}
-	email, err := normalizeEmail(in.Email)
-	if err != nil {
-		return err
-	}
-	if err := a.limit("reg-ip:"+a.clientIP(r), 10, time.Hour); err != nil {
-		return err
-	}
-	if err := a.limit("reg-email:"+email, 5, time.Hour); err != nil {
-		return err
-	}
-	n, err := a.recentChallenges(email, "register", now()-3600)
-	if err != nil {
-		return err
-	}
-	if n >= 5 {
-		return errRateLimited
-	}
-
-	var exists bool
-	if err := a.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM users WHERE email=?)`, email).Scan(&exists); err != nil {
-		return err
-	}
-	id := randToken(18)
-	if exists {
-		// Same response as a fresh signup (no account enumeration); tell the owner by email.
-		a.sendAsync(email, a.cfg.ServerName+" registration attempt",
-			"Someone tried to register this email address, but an account already exists. If this was you, log in instead. If not, you can ignore this email.\n")
-	} else {
-		cid, code, err := a.newChallenge("register", email, "")
-		if err != nil {
-			return err
-		}
-		id = cid
-		a.sendOTP(email, code, "registration")
-	}
-	respond(w, 202, map[string]any{"challenge_id": id, "expires_in": int(a.cfg.OTPTTL.Seconds())})
-	return nil
-}
-
-func (a *App) registerVerify(w http.ResponseWriter, r *http.Request) error {
-	var in struct {
-		ChallengeID string `json:"challenge_id"`
-		OTP         string `json:"otp"`
-	}
-	if err := decode(w, r, &in); err != nil {
-		return err
-	}
-	if err := a.limit("regv-ip:"+a.clientIP(r), 30, 10*time.Minute); err != nil {
-		return err
-	}
-	if _, err := a.checkOTP(in.ChallengeID, "register", strings.TrimSpace(in.OTP)); err != nil {
-		return err
-	}
-	token := randToken(32)
-	res, err := a.db.Exec(`UPDATE challenges SET verified_at=?, token_hash=?, expires_at=? WHERE id=? AND verified_at IS NULL`,
-		now(), sha256hex(token), now()+int64(regTokenTTL.Seconds()), in.ChallengeID)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n != 1 {
-		return errInvalidOTP
-	}
-	respond(w, 200, map[string]any{"registration_token": token, "expires_in": int(regTokenTTL.Seconds())})
-	return nil
-}
-
-func (a *App) registerComplete(w http.ResponseWriter, r *http.Request) error {
-	var in struct {
-		Token           string `json:"registration_token"`
+		Username        string `json:"username"`
 		Password        string `json:"password"`
 		PasswordConfirm string `json:"password_confirm"`
 		Vault           Vault  `json:"vault"`
@@ -237,7 +114,8 @@ func (a *App) registerComplete(w http.ResponseWriter, r *http.Request) error {
 	if err := decode(w, r, &in); err != nil {
 		return err
 	}
-	if err := a.limit("regc-ip:"+a.clientIP(r), 20, time.Hour); err != nil {
+	username, err := normalizeUsername(in.Username)
+	if err != nil {
 		return err
 	}
 	if err := validPassword(in.Password); err != nil {
@@ -249,77 +127,124 @@ func (a *App) registerComplete(w http.ResponseWriter, r *http.Request) error {
 	if err := in.Vault.validate(); err != nil {
 		return err
 	}
-	badTok := errf(400, "invalid_token", "Registration session is invalid or has expired. Please start again.")
-	if len(in.Token) < 20 || len(in.Token) > 100 {
-		return badTok
-	}
-	th := sha256hex(in.Token)
-	var email string
-	err := a.db.QueryRow(`SELECT email FROM challenges WHERE token_hash=? AND purpose='register' AND consumed=0 AND expires_at>?`, th, now()).Scan(&email)
-	if errors.Is(err, sql.ErrNoRows) {
-		return badTok
-	} else if err != nil {
+	if err := a.limit("reg-ip:"+a.clientIP(r), 10, time.Hour); err != nil {
 		return err
 	}
+	var exists bool
+	if err := a.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM users WHERE username=?)`, username).Scan(&exists); err != nil {
+		return err
+	}
+	if exists {
+		return errf(409, "username_taken", "That username is already taken.")
+	}
+	secret := newTOTPSecret()
 	hash := a.hashPassword(in.Password)
 	vault, _ := json.Marshal(in.Vault)
+	id := randToken(18)
+	if _, err := a.db.Exec(`INSERT INTO registrations(id,username,password_hash,vault,totp_secret,expires_at,created_at) VALUES(?,?,?,?,?,?,?)`,
+		id, username, hash, string(vault), a.sealSecret(secret), now()+int64(regTTL.Seconds()), now()); err != nil {
+		return err
+	}
+	issuer := a.cfg.ServerName
+	uri := "otpauth://totp/" + url.PathEscape(issuer) + ":" + url.PathEscape(username) +
+		"?secret=" + secret + "&issuer=" + url.QueryEscape(issuer) + "&algorithm=SHA1&digits=6&period=30"
+	respond(w, 201, map[string]any{
+		"registration_id": id,
+		"expires_in":      int(regTTL.Seconds()),
+		"totp":            map[string]any{"secret": secret, "uri": uri, "issuer": issuer, "account": username, "algorithm": "SHA1", "digits": 6, "period": 30},
+	})
+	return nil
+}
 
+func (a *App) registerComplete(w http.ResponseWriter, r *http.Request) error {
+	var in struct {
+		RegistrationID string `json:"registration_id"`
+		Code           string `json:"code"`
+	}
+	if err := decode(w, r, &in); err != nil {
+		return err
+	}
+	if err := a.limit("regc-ip:"+a.clientIP(r), 30, 10*time.Minute); err != nil {
+		return err
+	}
+	if len(in.RegistrationID) < 10 || len(in.RegistrationID) > 100 {
+		return errInvalidCode
+	}
+	// Count the attempt atomically before checking the code.
+	res, err := a.db.Exec(`UPDATE registrations SET attempts=attempts+1 WHERE id=? AND attempts<? AND expires_at>?`,
+		in.RegistrationID, a.cfg.MaxCodeAttempts, now())
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return errInvalidCode
+	}
+	var username, hash, vault, enc string
+	if err := a.db.QueryRow(`SELECT username,password_hash,vault,totp_secret FROM registrations WHERE id=?`, in.RegistrationID).
+		Scan(&username, &hash, &vault, &enc); err != nil {
+		return errInvalidCode
+	}
+	secret, err := a.openSecret(enc)
+	if err != nil {
+		return err
+	}
+	step, ok := verifyTOTP(secret, in.Code, 0)
+	if !ok {
+		return errInvalidCode
+	}
 	tx, err := a.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	res, err := tx.Exec(`UPDATE challenges SET consumed=1 WHERE token_hash=? AND purpose='register' AND consumed=0 AND expires_at>?`, th, now())
+	d, err := tx.Exec(`DELETE FROM registrations WHERE id=?`, in.RegistrationID)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n != 1 {
-		return badTok
+	if n, _ := d.RowsAffected(); n != 1 {
+		return errInvalidCode
 	}
 	id := newID()
-	if _, err := tx.Exec(`INSERT INTO users(id,email,password_hash,vault,created_at,updated_at) VALUES(?,?,?,?,?,?)`,
-		id, email, hash, string(vault), now(), now()); err != nil {
+	if _, err := tx.Exec(`INSERT INTO users(id,username,password_hash,vault,totp_secret,totp_last_step,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`,
+		id, username, hash, vault, enc, step, now(), now()); err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
-			return errf(409, "email_taken", "An account with this email already exists.")
+			return errf(409, "username_taken", "That username is already taken.")
 		}
 		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	respond(w, 201, map[string]any{"user_id": id, "email": email})
+	respond(w, 201, map[string]any{"user_id": id, "username": username})
 	return nil
 }
 
-// ---------- login ----------
+// ---------- login: username + password, then TOTP code ----------
 
 func (a *App) login(w http.ResponseWriter, r *http.Request) error {
 	var in struct {
-		Email    string `json:"email"`
+		Username string `json:"username"`
 		Password string `json:"password"`
 	}
 	if err := decode(w, r, &in); err != nil {
 		return err
 	}
-	email, err := normalizeEmail(in.Email)
-	if err != nil {
-		return err
-	}
-	if in.Password == "" || len(in.Password) > maxPassword {
+	username, err := normalizeUsername(in.Username)
+	if err != nil || in.Password == "" || len(in.Password) > maxPassword {
 		return errInvalidCreds
 	}
 	ip := a.clientIP(r)
 	if err := a.limit("login-ip:"+ip, 30, 10*time.Minute); err != nil {
 		return err
 	}
-	if err := a.limit("login-email:"+email, 30, 15*time.Minute); err != nil {
+	if err := a.limit("login-user:"+username, 30, 15*time.Minute); err != nil {
 		return err
 	}
-	if err := a.limit("login-pair:"+ip+"|"+email, 8, 15*time.Minute); err != nil {
+	if err := a.limit("login-pair:"+ip+"|"+username, 8, 15*time.Minute); err != nil {
 		return err
 	}
 	var uid, hash string
-	err = a.db.QueryRow(`SELECT id,password_hash FROM users WHERE email=?`, email).Scan(&uid, &hash)
+	err = a.db.QueryRow(`SELECT id,password_hash FROM users WHERE username=?`, username).Scan(&uid, &hash)
 	if errors.Is(err, sql.ErrNoRows) {
 		a.verifyPassword(in.Password, a.dummy) // equalise timing
 		return errInvalidCreds
@@ -329,26 +254,19 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) error {
 	if !a.verifyPassword(in.Password, hash) {
 		return errInvalidCreds
 	}
-	n, err := a.recentChallenges(email, "login", now()-3600)
-	if err != nil {
+	id := randToken(18)
+	if _, err := a.db.Exec(`INSERT INTO challenges(id,user_id,expires_at,created_at) VALUES(?,?,?,?)`,
+		id, uid, now()+int64(loginTTL.Seconds()), now()); err != nil {
 		return err
 	}
-	if n >= 8 {
-		return errRateLimited
-	}
-	id, code, err := a.newChallenge("login", email, uid)
-	if err != nil {
-		return err
-	}
-	a.sendOTP(email, code, "login")
-	respond(w, 200, map[string]any{"challenge_id": id, "otp_required": true, "expires_in": int(a.cfg.OTPTTL.Seconds())})
+	respond(w, 200, map[string]any{"challenge_id": id, "totp_required": true, "expires_in": int(loginTTL.Seconds())})
 	return nil
 }
 
 func (a *App) loginVerify(w http.ResponseWriter, r *http.Request) error {
 	var in struct {
 		ChallengeID string `json:"challenge_id"`
-		OTP         string `json:"otp"`
+		Code        string `json:"code"`
 		DeviceName  string `json:"device_name"`
 	}
 	if err := decode(w, r, &in); err != nil {
@@ -358,16 +276,48 @@ func (a *App) loginVerify(w http.ResponseWriter, r *http.Request) error {
 	if err := a.limit("logv-ip:"+ip, 30, 10*time.Minute); err != nil {
 		return err
 	}
-	c, err := a.checkOTP(in.ChallengeID, "login", strings.TrimSpace(in.OTP))
-	if err != nil {
-		return err
+	if len(in.ChallengeID) < 10 || len(in.ChallengeID) > 100 {
+		return errInvalidCode
 	}
-	res, err := a.db.Exec(`UPDATE challenges SET verified_at=? WHERE id=? AND verified_at IS NULL`, now(), in.ChallengeID)
+	res, err := a.db.Exec(`UPDATE challenges SET attempts=attempts+1 WHERE id=? AND used=0 AND expires_at>? AND attempts<?`,
+		in.ChallengeID, now(), a.cfg.MaxCodeAttempts)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
-		return errInvalidOTP
+		return errInvalidCode
+	}
+	var uid, username, enc string
+	var last int64
+	if err := a.db.QueryRow(`SELECT u.id,u.username,u.totp_secret,u.totp_last_step FROM challenges c JOIN users u ON u.id=c.user_id WHERE c.id=?`,
+		in.ChallengeID).Scan(&uid, &username, &enc, &last); err != nil {
+		return errInvalidCode
+	}
+	if err := a.limit("totp-user:"+uid, 10, 10*time.Minute); err != nil {
+		return err
+	}
+	secret, err := a.openSecret(enc)
+	if err != nil {
+		return err
+	}
+	step, ok := verifyTOTP(secret, in.Code, last)
+	if !ok {
+		return errInvalidCode
+	}
+	// Single-use: only one request can advance last_step to this value.
+	u, err := a.db.Exec(`UPDATE users SET totp_last_step=? WHERE id=? AND totp_last_step<?`, step, uid, step)
+	if err != nil {
+		return err
+	}
+	if n, _ := u.RowsAffected(); n != 1 {
+		return errInvalidCode
+	}
+	c, err := a.db.Exec(`UPDATE challenges SET used=1 WHERE id=? AND used=0`, in.ChallengeID)
+	if err != nil {
+		return err
+	}
+	if n, _ := c.RowsAffected(); n != 1 {
+		return errInvalidCode
 	}
 	device := strings.TrimSpace(in.DeviceName)
 	if device == "" {
@@ -380,16 +330,16 @@ func (a *App) loginVerify(w http.ResponseWriter, r *http.Request) error {
 	sid := newID()
 	exp := now() + int64(a.cfg.SessionTTL.Seconds())
 	if _, err := a.db.Exec(`INSERT INTO sessions(id,user_id,token_hash,device_name,ip,created_at,last_used_at,expires_at) VALUES(?,?,?,?,?,?,?,?)`,
-		sid, c.UserID, sha256hex(token), device, ip, now(), now(), exp); err != nil {
+		sid, uid, sha256hex(token), device, ip, now(), now(), exp); err != nil {
 		return err
 	}
 	var vault string
-	if err := a.db.QueryRow(`SELECT vault FROM users WHERE id=?`, c.UserID).Scan(&vault); err != nil {
+	if err := a.db.QueryRow(`SELECT vault FROM users WHERE id=?`, uid).Scan(&vault); err != nil {
 		return err
 	}
 	respond(w, 200, map[string]any{
 		"session_token": token, "session_id": sid, "expires_at": exp,
-		"user":  map[string]string{"id": c.UserID, "email": c.Email},
+		"user":  map[string]string{"id": uid, "username": username},
 		"vault": json.RawMessage(vault),
 	})
 	return nil
@@ -408,9 +358,9 @@ func (a *App) authenticate(r *http.Request) (*Session, error) {
 	}
 	var s Session
 	var last, exp int64
-	err := a.db.QueryRow(`SELECT s.id,s.user_id,u.email,s.last_used_at,s.expires_at
+	err := a.db.QueryRow(`SELECT s.id,s.user_id,u.username,s.last_used_at,s.expires_at
 		FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.revoked_at IS NULL`, sha256hex(tok)).
-		Scan(&s.ID, &s.UserID, &s.Email, &last, &exp)
+		Scan(&s.ID, &s.UserID, &s.Username, &last, &exp)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errUnauthorized
 	} else if err != nil {
@@ -431,7 +381,7 @@ func (a *App) sessionInfo(w http.ResponseWriter, r *http.Request, s *Session) er
 	if err := a.db.QueryRow(`SELECT expires_at FROM sessions WHERE id=?`, s.ID).Scan(&exp); err != nil {
 		return err
 	}
-	respond(w, 200, map[string]any{"session_id": s.ID, "user": map[string]string{"id": s.UserID, "email": s.Email}, "expires_at": exp})
+	respond(w, 200, map[string]any{"session_id": s.ID, "user": map[string]string{"id": s.UserID, "username": s.Username}, "expires_at": exp})
 	return nil
 }
 
@@ -550,8 +500,6 @@ func (a *App) changePassword(w http.ResponseWriter, r *http.Request, s *Session)
 		return err
 	}
 	n, _ := rv.RowsAffected()
-	a.sendAsync(s.Email, a.cfg.ServerName+" password changed",
-		"Your account password was just changed and other devices were signed out. If this wasn't you, contact the server administrator immediately.\n")
 	respond(w, 200, map[string]any{"changed": true, "other_sessions_revoked": n})
 	return nil
 }

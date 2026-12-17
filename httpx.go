@@ -26,7 +26,7 @@ func errf(status int, code, msg string) *apiError {
 }
 
 var (
-	errInvalidOTP   = errf(400, "invalid_otp", "The code is invalid or has expired.")
+	errInvalidCode  = errf(400, "invalid_code", "The authenticator code is invalid or has expired.")
 	errUnauthorized = errf(401, "unauthorized", "Authentication required, or the session has expired.")
 	errRateLimited  = errf(429, "rate_limited", "Too many requests. Please try again later.")
 	errNotFound     = errf(404, "not_found", "Resource not found.")
@@ -36,7 +36,6 @@ type App struct {
 	cfg     *Config
 	db      *sql.DB
 	log     *slog.Logger
-	mailer  Mailer
 	rl      *limiter
 	hashSem chan struct{}
 	dummy   string

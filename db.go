@@ -11,28 +11,33 @@ import (
 
 const schema = `
 CREATE TABLE IF NOT EXISTS users (
+	id             TEXT PRIMARY KEY,
+	username       TEXT NOT NULL UNIQUE,
+	password_hash  TEXT NOT NULL,
+	vault          TEXT NOT NULL,
+	totp_secret    TEXT NOT NULL,
+	totp_last_step INTEGER NOT NULL DEFAULT 0,
+	created_at     INTEGER NOT NULL,
+	updated_at     INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS registrations (
 	id            TEXT PRIMARY KEY,
-	email         TEXT NOT NULL UNIQUE,
+	username      TEXT NOT NULL,
 	password_hash TEXT NOT NULL,
 	vault         TEXT NOT NULL,
-	created_at    INTEGER NOT NULL,
-	updated_at    INTEGER NOT NULL
+	totp_secret   TEXT NOT NULL,
+	attempts      INTEGER NOT NULL DEFAULT 0,
+	expires_at    INTEGER NOT NULL,
+	created_at    INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS challenges (
-	id          TEXT PRIMARY KEY,
-	purpose     TEXT NOT NULL,
-	email       TEXT NOT NULL,
-	user_id     TEXT,
-	code_hash   TEXT NOT NULL,
-	attempts    INTEGER NOT NULL DEFAULT 0,
-	expires_at  INTEGER NOT NULL,
-	verified_at INTEGER,
-	token_hash  TEXT,
-	consumed    INTEGER NOT NULL DEFAULT 0,
-	created_at  INTEGER NOT NULL
+	id         TEXT PRIMARY KEY,
+	user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	attempts   INTEGER NOT NULL DEFAULT 0,
+	used       INTEGER NOT NULL DEFAULT 0,
+	expires_at INTEGER NOT NULL,
+	created_at INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_challenges_email ON challenges(email, purpose, created_at);
-CREATE INDEX IF NOT EXISTS idx_challenges_token ON challenges(token_hash);
 CREATE TABLE IF NOT EXISTS sessions (
 	id           TEXT PRIMARY KEY,
 	user_id      TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,

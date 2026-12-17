@@ -18,7 +18,7 @@ install -d -m 750 -o root -g accountsrv /etc/account-server
 if [ ! -f /etc/account-server/env ]; then
   sed "s|CHANGE_ME_SECRET|$(openssl rand -hex 32)|" deploy/env.example > /etc/account-server/env
   chown root:accountsrv /etc/account-server/env; chmod 640 /etc/account-server/env
-  echo ">> Edit /etc/account-server/env (SMTP settings) then: systemctl restart account-server"
+  echo ">> Back up SECRET_KEY in /etc/account-server/env: it encrypts every user's TOTP secret. Losing it locks everyone out."
 fi
 
 install -m 644 deploy/account-server.service /etc/systemd/system/account-server.service

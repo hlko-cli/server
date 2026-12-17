@@ -33,18 +33,12 @@ func main() {
 
 	a := &App{cfg: cfg, db: db, log: log, rl: newLimiter(), hashSem: make(chan struct{}, 4)}
 	a.dummy = hashPasswordRaw("dummy-password-for-timing")
-	if cfg.Mail.Driver == "log" {
-		a.mailer = logMailer{log}
-	} else {
-		a.mailer = smtpMailer{cfg.Mail}
-	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", a.wrap(a.health))
 	mux.HandleFunc("GET /v1/info", a.wrap(a.info))
 
 	mux.HandleFunc("POST /v1/auth/register/start", a.wrap(a.registerStart))
-	mux.HandleFunc("POST /v1/auth/register/verify", a.wrap(a.registerVerify))
 	mux.HandleFunc("POST /v1/auth/register/complete", a.wrap(a.registerComplete))
 	mux.HandleFunc("POST /v1/auth/login", a.wrap(a.login))
 	mux.HandleFunc("POST /v1/auth/login/verify", a.wrap(a.loginVerify))
@@ -128,6 +122,7 @@ func (a *App) janitor(ctx context.Context) {
 		case <-t.C:
 			n := now()
 			_, _ = a.db.Exec(`DELETE FROM challenges WHERE expires_at<?`, n-86400)
+			_, _ = a.db.Exec(`DELETE FROM registrations WHERE expires_at<?`, n-86400)
 			_, _ = a.db.Exec(`DELETE FROM sessions WHERE expires_at<? OR revoked_at<?`, n-86400, n-7*86400)
 			a.rl.prune(time.Hour)
 		}
