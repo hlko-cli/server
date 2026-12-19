@@ -1,0 +1,8 @@
+# Copy to terraform.tfvars and edit.
+region          = "us-east-1"
+domain_name     = "accounts.example.com"
+route53_zone_id = "Z0123456789ABCDEFGHIJ"
+
+# First apply: create the infrastructure and the (empty) image repository.
+desired_count = 0
+# After scripts/deploy.sh has pushed an image, set this to 1 (or 2 for redundancy) and apply again.

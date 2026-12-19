@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.env
+*.log
+infra/terraform/.terraform/
+infra/terraform/*.tfstate
+infra/terraform/*.tfstate.*
+infra/terraform/terraform.tfvars
