@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HLKO</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/app.css">
+<script defer src="/assets/argon2.umd.min.js"></script>
+<script defer src="/assets/crypto.js"></script>
+<script defer src="/assets/app.js"></script>
+</head>
+<body>
+<main class="shell">
+  <header class="topbar">
+    <div class="brand"><span class="logo">◆</span> HLKO</div>
+    <div id="top-user" class="top-user" hidden>
+      <span id="top-username"></span>
+      <button id="logout-btn" class="btn ghost small" type="button">Sign out</button>
+    </div>
+  </header>
+
+  <section id="loading" class="card center">
+    <p class="muted">Loading…</p>
+  </section>
+
+  <section id="setup-view" class="card" hidden>
+    <h1>Create your account</h1>
+    <p class="muted">This server is for one user. Pick the username and password you will also use in the launcher.</p>
+    <form id="setup-form" autocomplete="off">
+      <label>Username
+        <input id="setup-username" name="username" autocomplete="username" required minlength="3" maxlength="32" pattern="[A-Za-z0-9._\-]+" spellcheck="false">
+      </label>
+      <label>Password
+        <input id="setup-password" name="password" type="password" autocomplete="new-password" required minlength="10">
+      </label>
+      <label>Confirm password
+        <input id="setup-confirm" name="confirm" type="password" autocomplete="new-password" required minlength="10">
+      </label>
+      <p id="setup-error" class="error" hidden></p>
+      <button class="btn primary" type="submit">Create account</button>
+    </form>
+  </section>
+
+  <section id="login-view" class="card" hidden>
+    <h1>Sign in</h1>
+    <p class="muted">Use the account created for this server.</p>
+    <form id="login-form" autocomplete="off">
+      <label>Username
+        <input id="login-username" name="username" autocomplete="username" required spellcheck="false">
+      </label>
+      <label>Password
+        <input id="login-password" name="password" type="password" autocomplete="current-password" required>
+      </label>
+      <p id="login-error" class="error" hidden></p>
+      <button class="btn primary" type="submit">Continue</button>
+    </form>
+  </section>
+
+  <section id="totp-setup-view" class="card" hidden>
+    <h1>Set up your authenticator</h1>
+    <p class="muted">Scan this QR code with an authenticator app, or enter the key manually. Then type the 6-digit code it shows.</p>
+    <div class="qr-wrap"><img id="totp-qr" alt="Authenticator QR code" width="256" height="256"></div>
+    <div class="keyrow">
+      <span class="label">Key</span>
+      <code id="totp-secret"></code>
+      <button id="copy-secret-btn" class="btn ghost small" type="button">Copy</button>
+    </div>
+    <details class="backups">
+      <summary>Backup codes (save these now — shown only once)</summary>
+      <ul id="backup-codes" class="codes"></ul>
+    </details>
+    <form id="totp-setup-form" autocomplete="off">
+      <label>Code from your authenticator app
+        <input id="totp-setup-code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required>
+      </label>
+      <p id="totp-setup-error" class="error" hidden></p>
+      <button class="btn primary" type="submit">Verify and continue</button>
+    </form>
+  </section>
+
+  <section id="pending-setup-view" class="card" hidden>
+    <h1>Finish authenticator setup</h1>
+    <p class="muted">Your account was created, but the authenticator setup was not finished. Confirm your password to show a new QR code and backup codes.</p>
+    <form id="pending-setup-form" autocomplete="off">
+      <label>Password
+        <input id="pending-setup-password" type="password" autocomplete="current-password" required>
+      </label>
+      <p id="pending-setup-error" class="error" hidden></p>
+      <button class="btn primary" type="submit">Continue setup</button>
+    </form>
+  </section>
+
+  <section id="totp-login-view" class="card" hidden>
+    <h1>Two-step verification</h1>
+    <p class="muted">Enter the 6-digit code from your authenticator app, or one of your backup codes.</p>
+    <form id="totp-login-form" autocomplete="off">
+      <label>Authentication code
+        <input id="totp-login-code" autocomplete="one-time-code" required spellcheck="false">
+      </label>
+      <p id="totp-login-error" class="error" hidden></p>
+      <div class="actions">
+        <button class="btn primary" type="submit">Verify</button>
+        <button id="totp-login-back" class="btn ghost" type="button">Back</button>
+      </div>
+    </form>
+  </section>
+
+  <section id="dashboard-view" class="card wide" hidden>
+    <div class="dash-head">
+      <div>
+        <h1>Your data</h1>
+        <p id="dash-sub" class="muted"></p>
+      </div>
+      <button id="lock-btn" class="btn ghost small" type="button" hidden>Lock secrets</button>
+    </div>
+    <div id="vault-unlock" class="unlock">
+      <p class="muted">Enter your account password to unlock the credential vault in this browser. Decryption happens only on this device.</p>
+      <form id="unlock-form" class="inline-form" autocomplete="off">
+        <input id="unlock-password" type="password" placeholder="Password" autocomplete="current-password" required>
+        <button id="unlock-btn" class="btn primary" type="submit">Unlock</button>
+      </form>
+      <p id="unlock-error" class="error" hidden></p>
+    </div>
+    <div id="vault-status" class="notice" hidden></div>
+    <div id="servers-list" class="servers"></div>
+  </section>
+</main>
+</body>
+</html>

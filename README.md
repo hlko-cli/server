@@ -1,122 +1,155 @@
-# fc-account-server
+# HLKO account server
 
-A small account server for **fc-launcher**. It runs as one Node.js process on an EC2 instance, behind an Application Load Balancer, with PostgreSQL on Amazon RDS. No Docker.
+A single-user Go account server for the HLKO launcher, built on
+[PocketBase](https://pocketbase.io). It implements the Better Auth compatible
+endpoints the launcher calls (username + password + TOTP) and the own
+`/api/vault` and `/api/servers` endpoints, and serves a small browser UI for
+creating the account and viewing saved servers.
 
-- **Accounts:** [Better Auth](https://www.better-auth.com) with a unique **username**, a **password** (10+ characters) and a mandatory **TOTP authenticator code** (plus backup codes). No email.
-- **Storage:** two app tables, the user's *wrapped* vault key and their saved SSH servers. The client encrypts everything sensitive first, so the server only holds ciphertext.
-- **Light:** one process (about 150 MB of RAM), no Docker, no queue, no cache. A `t4g.small` or `t3.small` is plenty.
+Everything sensitive is encrypted by the launcher before it reaches this
+server: `wrapped` is the password-wrapped vault key and `secretEnc` is the
+encrypted SSH password or private key. The server stores them as opaque data.
 
-```
-fc-launcher ──HTTPS──▶ ALB (ACM certificate) ──HTTP :3000──▶ EC2 (systemd, Node 22) ──TLS──▶ RDS PostgreSQL
-```
+## How it works
 
-## Set it up on AWS
+- **One account per server.** The first visit to the URL shows a Create Account
+  form. After you confirm a TOTP code, sign-up is locked everywhere, including
+  the launcher's registration endpoints.
+- **Browser setup.** Creating the account shows a QR code, the manual base32
+  key and one-time backup codes. Entering a 6-digit code finishes setup. Later
+  sign-ins ask for the password and then the authenticator (or backup) code.
+- **TUI launcher.** Add the server URL in the launcher (`Add Server`), then
+  sign in with the same username, password and authenticator code. The
+  launcher creates the credential vault on first login and saves SSH servers
+  there.
+- **Viewing data in the browser.** The dashboard lists saved SSH servers. The
+  Reveal button unwraps the vault key with your password using Argon2id and
+  decrypts that server's secret with AES-256-GCM, all inside the browser tab.
+  The server never sees the vault key or plaintext credentials.
 
-Use one region and one VPC for everything. Create the security groups first.
+## Install on AWS EC2 (Ubuntu, no Docker)
 
-1. **Security groups**
-   - `fc-alb`: inbound 80 and 443 from anywhere.
-   - `fc-app`: inbound **3000 from `fc-alb`** and 22 from your IP (or use SSM instead of SSH).
-   - `fc-db`: inbound **5432 from `fc-app`**.
-2. **RDS:** PostgreSQL 16, `db.t4g.micro`, storage encrypted, **Public access: No**, security group `fc-db`, initial database name `accounts`, automated backups on. Note the endpoint, user and password. Avoid `/`, `@`, spaces and `"` in the password (RDS forbids them anyway).
-3. **EC2:** Ubuntu 24.04, `t4g.small` (or `t3.small`), in a subnet of the same VPC, security group `fc-app`. Give it 2 to 4 GB more disk than the default if you like; the app itself is tiny.
-4. **Certificate (ACM):** request a public certificate for your domain (for example `accounts.example.com`) in the same region and validate it by DNS.
-5. **Load balancer:** an internet-facing Application Load Balancer in two public subnets, security group `fc-alb`.
-   - Target group: type *Instances*, protocol HTTP, port **3000**, health check path **`/healthz`** (success code 200). Register the EC2 instance.
-   - Listener **443** (HTTPS) with the ACM certificate, forwarding to that target group.
-   - Listener **80** redirecting to HTTPS (301).
-6. **DNS:** a Route 53 (or any DNS) record `accounts.example.com` pointing to the load balancer (Route 53: an *alias A* record).
+Use a fresh Ubuntu 22.04 or 24.04 instance.
 
-## Install the app on the instance
-
-Copy this folder to the instance (`scp -r fc-account-server ubuntu@<ip>:` or `git clone`), then:
-
-```sh
-cd fc-account-server
-sudo ./deploy/install.sh
-```
-
-The script installs Node 22, builds the app, installs a hardened systemd service, downloads the RDS certificate bundle and asks for: the public URL (`https://accounts.example.com`), the RDS endpoint, database name, user and password. It writes `/etc/fc-account-server/env` (root-only, with a generated auth secret) and starts the service. The first start creates the database tables.
-
-Check it:
+1. **Security group:** allow inbound TCP `22`, `80` and `443` (ports 80/443
+   are needed for the Let's Encrypt certificate and HTTPS).
+2. **Elastic IP (recommended):** associate an Elastic IP so the public
+   address — and therefore the default hostname — stays the same across
+   stop/start.
+3. Copy this `server/` directory to the instance and run the installer:
 
 ```sh
-curl http://127.0.0.1:3000/readyz      # on the instance: {"status":"ready"}
-curl https://accounts.example.com/readyz
+sudo ./install.sh
 ```
 
-If the target group shows the instance as healthy, you are done. Point the launcher at it: `fc-launcher --official-url https://accounts.example.com`.
-
-## Operate it
+By default the installer reads the instance's public IPv4 from EC2 metadata
+and uses `<a-b-c-d>.sslip.io` (dots replaced by dashes) as the hostname.
+sslip.io resolves that name back to the IP, so Let's Encrypt can issue a
+trusted certificate without buying a domain. If you have your own domain
+pointing at the instance, pass it explicitly:
 
 ```sh
-sudo systemctl status fc-account-server
-sudo journalctl -u fc-account-server -f          # logs (JSON lines)
-sudo systemctl restart fc-account-server
-sudo nano /etc/fc-account-server/env             # change settings, then restart
-sudo ./deploy/install.sh                         # update: copy the new code over, run again (keeps your env file)
+sudo ./install.sh --host hlko.example.com
 ```
 
-- **Close registration:** set `ALLOW_SIGNUP=false` in the env file and restart.
-- **More capacity or redundancy:** launch a second instance the same way and register it in the target group. The app is stateless, and rate limits and sessions live in the database.
-- **Backups:** RDS automated backups. The vault and server tables are in them.
-- **Don't change `BETTER_AUTH_SECRET`:** doing so signs everyone out and makes stored TOTP secrets unreadable.
-- First install on a 1 GB instance can be slow while it builds. A `small` size avoids that.
+The script installs Go (if needed), builds and installs `hlko-server`, creates
+the `hlko` system user and `/var/lib/hlko`, writes a persistent 32-character
+`HLKO_ENCRYPTION_KEY` to `/etc/hlko/hlko-server.env`, installs and starts the
+`hlko-server` systemd service with PocketBase's built-in Let's Encrypt
+support, and prints the URL. It is safe to re-run to update the binary; the
+data directory and encryption key are kept.
 
-## API (what fc-launcher calls)
+If the instance uses `ufw`, active status is detected and ports 80/443 are
+opened automatically. EC2 security groups are managed outside the instance.
+When the URL does not answer immediately, check:
 
-| Endpoint | Purpose |
-|---|---|
-| `POST /api/auth/sign-up/email`, `/is-username-available`, `/sign-in/username`, `/sign-out`, `/change-password` | accounts and sessions (Better Auth) |
-| `POST /api/auth/two-factor/enable`, `/verify-totp`, `/verify-backup-code` | authenticator setup and login code |
-| `GET/PUT /api/vault` | the wrapped vault key `{ "wrapped": {...} }`; 404 when none |
-| `GET /api/servers` | `{ "servers": [Record] }` |
-| `PUT /api/servers/:id` | upsert a record (`id` must match the URL) |
-| `DELETE /api/servers/:id` | delete, 204 |
-| `GET /healthz`, `GET /readyz` | liveness (no database) and readiness (database ping) |
+```sh
+systemctl status hlko-server
+journalctl -u hlko-server -n 50 --no-pager
+```
 
-`/api/vault` and `/api/servers` need a session whose authenticator setup is finished (otherwise 401/403). Errors are `{ "message": "..." }`.
+### First run
 
-## Configuration (`/etc/fc-account-server/env`)
+1. Open the printed URL in a browser.
+2. Create the account (username + password, at least 10 characters). Keep the
+   password: it is also the credential-vault password used by the launcher.
+3. Scan the QR code with an authenticator app (or enter the shown key), save
+   the backup codes, and enter a 6-digit code to finish.
+4. In the TUI launcher choose **Add Server**, enter a name and the same URL,
+   and sign in with the username, password and authenticator code.
+5. Add SSH servers in the launcher. Refresh the browser dashboard to see
+   them; click **Unlock** and **Reveal secret** to decrypt credentials there.
 
-| Variable | Default | Notes |
+### Operations
+
+```sh
+# update after copying new source code
+sudo ./install.sh --host <same host as before>
+
+# logs
+journalctl -u hlko-server -f
+
+# back up data (SQLite database, vault, servers, certificate cache)
+sudo tar -C /var/lib -czf hlko-backup.tgz hlko
+
+# restart / stop
+sudo systemctl restart hlko-server
+sudo systemctl stop hlko-server
+
+# uninstall
+sudo systemctl disable --now hlko-server
+sudo rm -f /etc/systemd/system/hlko-server.service /usr/local/bin/hlko-server
+sudo rm -rf /etc/hlko /var/lib/hlko
+```
+
+Back up `/var/lib/hlko` and `/etc/hlko/hlko-server.env`. There is no password
+or vault-key recovery for an account.
+
+## Run locally
+
+```sh
+cd server
+go run . serve --http=127.0.0.1:8090
+```
+
+Open `http://127.0.0.1:8090`. Plain HTTP is only acceptable for loopback
+development; the launcher requires HTTPS for every other address. Data lives
+in `$HLKO_DATA_DIR` (default `./pb_data`) — delete it if you are upgrading
+from the old multi-user schema. PocketBase's admin dashboard is at `/_/` if
+you create a superuser (`go run . superuser upsert admin@example.com '...'`).
+
+## Configuration
+
+| Variable | Default | Purpose |
 |---|---|---|
-| `BETTER_AUTH_URL` | required | the public https URL |
-| `BETTER_AUTH_SECRET` | required | 32+ characters, generated by the installer |
-| `DB_HOST`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_PORT` | required (or `DATABASE_URL`) | RDS connection |
-| `DATABASE_SSL` | `verify-full` | the installer also sets `DATABASE_SSL_CA_PATH` to the RDS CA bundle |
-| `TRUST_PROXY` | `true` | behind the ALB the client IP is the last `X-Forwarded-For` entry |
-| `ALLOW_SIGNUP` | `true` | `false` closes registration |
-| `TOTP_ISSUER` | `fc-launcher` | name shown in authenticator apps |
-| `MAX_SERVERS_PER_USER` | `500` | |
+| `HLKO_DATA_DIR` | `./pb_data` (`/var/lib/hlko` via systemd) | PocketBase data directory (`--dir` overrides) |
+| `HLKO_ENCRYPTION_KEY` | unset | 32-character key PocketBase uses to encrypt its settings table |
+
+The installer writes both variables to `/etc/hlko/hlko-server.env`.
 
 ## Security notes
 
-- A database leak exposes only ciphertext, usernames, host names and (encrypted) TOTP secrets.
-- Sign-in, TOTP, password change and sign-up have strict, database-backed rate limits. The app's own endpoints are rate limited per IP, size-capped and validated.
-- The service runs as an unprivileged user with systemd sandboxing; the database is private and reachable only from the app's security group; the instance accepts app traffic only from the load balancer.
-- No account recovery: a lost password means the vault cannot be decrypted.
-- Not included: AWS WAF, multi-region failover, an account deletion endpoint.
+- Passwords are hashed with Argon2id (same profile as the launcher's vault).
+  Failed sign-in and TOTP attempts are rate-limited in memory per client IP.
+- TOTP secrets are generated server-side. QR codes are rendered server-side as
+  PNG data URLs. Backup codes are returned once and stored only as SHA-256
+  hashes; each code is consumed on use.
+- Sessions are random 256-bit tokens stored hashed in the database and
+  delivered as `HttpOnly`, `SameSite=Lax` cookies (`Secure` on HTTPS or behind
+  a proxy sending `X-Forwarded-Proto: https`).
+- Browser requests are same-origin only; cross-origin requests with a
+  mismatched `Origin` are rejected. The browser UI is served with a strict
+  Content-Security-Policy and no external resources.
+- Browser decryption uses a locally bundled Argon2id WASM build
+  (`hash-wasm`, MIT) and WebCrypto AES-GCM. Vault keys live only in page memory
+  and are cleared on lock, sign-out or page unload.
+- PocketBase's built-in collections API is locked down: the custom collections
+  have no API rules, so only these endpoints and PocketBase superusers can
+  read or write them.
 
-## Develop locally
+## Tests
 
 ```sh
-npm install
-# any Postgres 14+; see .env.example
-npm run dev
-npm run typecheck && npm test
-```
-
-## Layout
-
-```
-src/index.ts        startup, migrations, graceful shutdown
-src/app.ts          middleware, routes, error handling
-src/auth.ts         Better Auth setup (username + TOTP)
-src/config.ts       environment validation
-src/migrations.ts   app tables
-src/routes/         health, vault, servers
-src/repositories/   SQL
-src/middleware/     request context, auth guard, rate limit
-deploy/             install.sh and the systemd unit
+go vet ./...
+go test -race -count=1 ./...
 ```
