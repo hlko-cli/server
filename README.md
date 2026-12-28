@@ -1,155 +1,109 @@
-# HLKO account server
+# hlko-server
 
-A single-user Go account server for the HLKO launcher, built on
-[PocketBase](https://pocketbase.io). It implements the Better Auth compatible
-endpoints the launcher calls (username + password + TOTP) and the own
-`/api/vault` and `/api/servers` endpoints, and serves a small browser UI for
-creating the account and viewing saved servers.
+The account server for HLKO: **one Go binary** with an embedded SQLite database.
+**One account**, created and managed only on the server itself. It stores your saved
+SSH servers and their credentials **encrypted by the client**; the server can never
+read a password or private key.
 
-Everything sensitive is encrypted by the launcher before it reaches this
-server: `wrapped` is the password-wrapped vault key and `secretEnc` is the
-encrypted SSH password or private key. The server stores them as opaque data.
+It speaks plain HTTP on a **local port only** (`127.0.0.1:8787`). The domain name and
+HTTPS come from a **Cloudflare tunnel** (`cloudflared`) in front of it.
 
-## How it works
-
-- **One account per server.** The first visit to the URL shows a Create Account
-  form. After you confirm a TOTP code, sign-up is locked everywhere, including
-  the launcher's registration endpoints.
-- **Browser setup.** Creating the account shows a QR code, the manual base32
-  key and one-time backup codes. Entering a 6-digit code finishes setup. Later
-  sign-ins ask for the password and then the authenticator (or backup) code.
-- **TUI launcher.** Add the server URL in the launcher (`Add Server`), then
-  sign in with the same username, password and authenticator code. The
-  launcher creates the credential vault on first login and saves SSH servers
-  there.
-- **Viewing data in the browser.** The dashboard lists saved SSH servers. The
-  Reveal button unwraps the vault key with your password using Argon2id and
-  decrypts that server's secret with AES-256-GCM, all inside the browser tab.
-  The server never sees the vault key or plaintext credentials.
-
-## Install on AWS EC2 (Ubuntu, no Docker)
-
-Use a fresh Ubuntu 22.04 or 24.04 instance.
-
-1. **Security group:** allow inbound TCP `22`, `80` and `443` (ports 80/443
-   are needed for the Let's Encrypt certificate and HTTPS).
-2. **Elastic IP (recommended):** associate an Elastic IP so the public
-   address — and therefore the default hostname — stays the same across
-   stop/start.
-3. Copy this `server/` directory to the instance and run the installer:
-
-```sh
-sudo ./install.sh
+```
+hlko client ──https──▶ Cloudflare ──tunnel──▶ cloudflared ──http──▶ 127.0.0.1:8787 hlko-server ──▶ SQLite
 ```
 
-By default the installer reads the instance's public IPv4 from EC2 metadata
-and uses `<a-b-c-d>.sslip.io` (dots replaced by dashes) as the hostname.
-sslip.io resolves that name back to the IP, so Let's Encrypt can issue a
-trusted certificate without buying a domain. If you have your own domain
-pointing at the instance, pass it explicitly:
+## Install
 
 ```sh
-sudo ./install.sh --host hlko.example.com
+make deps && make build            # → bin/hlko-server  (pure Go, no CGO)
+sudo ./bin/hlko-server --install   # copies itself to /usr/local/bin, runs as a service, starts at every boot
+sudo hlko-server --login           # create the account
 ```
 
-The script installs Go (if needed), builds and installs `hlko-server`, creates
-the `hlko` system user and `/var/lib/hlko`, writes a persistent 32-character
-`HLKO_ENCRYPTION_KEY` to `/etc/hlko/hlko-server.env`, installs and starts the
-`hlko-server` systemd service with PocketBase's built-in Let's Encrypt
-support, and prints the URL. It is safe to re-run to update the binary; the
-data directory and encryption key are kept.
+`--install` creates an unprivileged `hlko` user, `/var/lib/hlko-server` (data),
+`/etc/hlko-server/hlko-server.env` (settings) and a systemd unit, then enables and starts it.
+`--install --listen 127.0.0.1:9000` picks another port. Build on another machine with
+`make dist` and copy `dist/hlko-server-linux-amd64` (or `-arm64`) over.
 
-If the instance uses `ufw`, active status is detected and ports 80/443 are
-opened automatically. EC2 security groups are managed outside the instance.
-When the URL does not answer immediately, check:
+The service **keeps the port closed until an account exists**, opens it within a few
+seconds after you create one, and closes it again if the account is removed.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `hlko-server` | run the server (this is what the service runs) |
+| `sudo hlko-server --install` / `--uninstall [--purge]` | add / remove the boot service |
+| `sudo hlko-server --login` | local admin screen (below) |
+| `hlko-server --status` | running or not, which port is open, account, log path (exit code 0 = running, 3 = not) |
+| `sudo hlko-server --log [-n 200] [-f]` | show the last lines of the log; `-f` keeps following it |
+| `hlko-server --version` | |
+
+### `--login`
+
+- **No account yet:** username (3-32 chars), password (10+), confirm, then a **QR code** to scan with
+  Google Authenticator (or any TOTP app; the key is shown to type by hand if the terminal is too short)
+  and 8 one-time **backup codes** (`ctrl+t` switches). The account is created only after you enter a valid code.
+- **Account exists:** sign in with username, password and an authenticator code (a backup code works too). Then:
+  - **Stored credentials**: name, user@host:port, auth, whether the host key is pinned, size of the encrypted secret.
+  - **Change password**: re-encrypts the stored vault key so saved credentials keep working; signs out all clients.
+  - **Server status**, **Remove account** (deletes everything, closes the port).
+- **Forgot password** (`ctrl+r` on the sign-in screen): needs an authenticator (or backup) code, sets a new password and
+  **deletes every stored credential and the vault**, because they cannot be decrypted without the old password.
+  The authenticator keeps working. If you lose the authenticator and the backup codes too, stop the service,
+  delete `/var/lib/hlko-server/hlko-server.db*` and create a new account.
+
+## Cloudflare tunnel
+
+Quick test (random `https://….trycloudflare.com` address, no account needed):
 
 ```sh
-systemctl status hlko-server
-journalctl -u hlko-server -n 50 --no-pager
+cloudflared tunnel --url http://127.0.0.1:8787
 ```
 
-### First run
+Your own domain: create a named tunnel in the Cloudflare dashboard (or `cloudflared tunnel create`), add a public
+hostname with service `http://127.0.0.1:8787`, and run `cloudflared service install <token>` so it also starts at boot.
+In the HLKO client, Add Server with `https://your-hostname`.
 
-1. Open the printed URL in a browser.
-2. Create the account (username + password, at least 10 characters). Keep the
-   password: it is also the credential-vault password used by the launcher.
-3. Scan the QR code with an authenticator app (or enter the shown key), save
-   the backup codes, and enter a 6-digit code to finish.
-4. In the TUI launcher choose **Add Server**, enter a name and the same URL,
-   and sign in with the username, password and authenticator code.
-5. Add SSH servers in the launcher. Refresh the browser dashboard to see
-   them; click **Unlock** and **Reveal secret** to decrypt credentials there.
+The server uses `CF-Connecting-IP` (only from the local tunnel process) to rate-limit failed sign-ins per visitor.
+It refuses to start on a non-local address unless you set `HLKO_ALLOW_PUBLIC=1` (plain HTTP must not face the internet).
 
-### Operations
+## API (what the HLKO client uses)
 
-```sh
-# update after copying new source code
-sudo ./install.sh --host <same host as before>
+Sign-in follows Better Auth's shapes. There is no registration endpoint: `sign-up` and `two-factor/enable` answer 403.
 
-# logs
-journalctl -u hlko-server -f
-
-# back up data (SQLite database, vault, servers, certificate cache)
-sudo tar -C /var/lib -czf hlko-backup.tgz hlko
-
-# restart / stop
-sudo systemctl restart hlko-server
-sudo systemctl stop hlko-server
-
-# uninstall
-sudo systemctl disable --now hlko-server
-sudo rm -f /etc/systemd/system/hlko-server.service /usr/local/bin/hlko-server
-sudo rm -rf /etc/hlko /var/lib/hlko
-```
-
-Back up `/var/lib/hlko` and `/etc/hlko/hlko-server.env`. There is no password
-or vault-key recovery for an account.
-
-## Run locally
-
-```sh
-cd server
-go run . serve --http=127.0.0.1:8090
-```
-
-Open `http://127.0.0.1:8090`. Plain HTTP is only acceptable for loopback
-development; the launcher requires HTTPS for every other address. Data lives
-in `$HLKO_DATA_DIR` (default `./pb_data`) — delete it if you are upgrading
-from the old multi-user schema. PocketBase's admin dashboard is at `/_/` if
-you create a superuser (`go run . superuser upsert admin@example.com '...'`).
-
-## Configuration
-
-| Variable | Default | Purpose |
+| Method | Path | Notes |
 |---|---|---|
-| `HLKO_DATA_DIR` | `./pb_data` (`/var/lib/hlko` via systemd) | PocketBase data directory (`--dir` overrides) |
-| `HLKO_ENCRYPTION_KEY` | unset | 32-character key PocketBase uses to encrypt its settings table |
-
-The installer writes both variables to `/etc/hlko/hlko-server.env`.
+| POST | `/api/auth/sign-in/username` | `{username, password}` → `{"twoFactorRedirect": true}` and a short-lived `hlko_2fa` cookie |
+| POST | `/api/auth/two-factor/verify-totp` | `{code}` → session cookie `hlko_session` (7 days). A code works once. |
+| POST | `/api/auth/two-factor/verify-backup-code` | one-time backup code |
+| POST | `/api/auth/sign-out`, `/api/auth/change-password` | |
+| GET/PUT | `/api/vault` | the wrapped vault key (404 until the client creates it) |
+| GET | `/api/servers` · PUT/DELETE `/api/servers/{id}` | encrypted records |
+| GET | `/healthz` | `{"ok":true,"service":"hlko-server"}` |
 
 ## Security notes
 
-- Passwords are hashed with Argon2id (same profile as the launcher's vault).
-  Failed sign-in and TOTP attempts are rate-limited in memory per client IP.
-- TOTP secrets are generated server-side. QR codes are rendered server-side as
-  PNG data URLs. Backup codes are returned once and stored only as SHA-256
-  hashes; each code is consumed on use.
-- Sessions are random 256-bit tokens stored hashed in the database and
-  delivered as `HttpOnly`, `SameSite=Lax` cookies (`Secure` on HTTPS or behind
-  a proxy sending `X-Forwarded-Proto: https`).
-- Browser requests are same-origin only; cross-origin requests with a
-  mismatched `Origin` are rejected. The browser UI is served with a strict
-  Content-Security-Policy and no external resources.
-- Browser decryption uses a locally bundled Argon2id WASM build
-  (`hash-wasm`, MIT) and WebCrypto AES-GCM. Vault keys live only in page memory
-  and are cleared on lock, sign-out or page unload.
-- PocketBase's built-in collections API is locked down: the custom collections
-  have no API rules, so only these endpoints and PocketBase superusers can
-  read or write them.
+- Passwords: Argon2id. TOTP: RFC 6238 (SHA-1, 6 digits, ±1 step), each code usable once. Backup codes: stored hashed, single use.
+- Sessions: random 256-bit tokens, only their SHA-256 is stored; cookies are `HttpOnly; Secure; SameSite=Strict`.
+- 5 failed attempts from an address lock it out for 15 minutes; 5 wrong codes end a sign-in attempt; the local `--login` allows 5 failures per run.
+- Writes whose `Origin` is not this site (https and the tunnel's host) are refused. Request bodies are size-limited.
+- The service runs as an unprivileged user with a read-only system and one writable directory.
+- The TOTP secret is stored in the database file (mode 0600, owned by `hlko`). Protect the machine and its backups.
+- The server never holds a vault key, so changing the password locally needs the current password.
+- Logs go to `/var/lib/hlko-server/hlko-server.log` (rotated at 5 MB, one backup) and to journald. They never contain passwords, codes or tokens.
 
-## Tests
+## Layout
 
-```sh
-go vet ./...
-go test -race -count=1 ./...
+```
+cmd/hlko-server/     main: server, --login, --status, --log, --install
+internal/config/     settings (HLKO_* environment, flags)
+internal/store/      SQLite: account, sessions, vault, servers
+internal/auth/       Argon2id, TOTP, backup codes
+internal/api/        HTTP API, rate limiting
+internal/supervisor/ opens and closes the port as the account appears and disappears
+internal/service/    systemd install/uninstall, status
+internal/logx/       rotating log file, tail and follow
+internal/tui/        the local --login screen
+internal/vault/      envelope format shared with the client (for local password change)
 ```

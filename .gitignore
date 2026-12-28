@@ -1,2 +1,5 @@
-/pb_data/
-/hlko-server
+/bin/
+/dist/
+*.db
+*.db-wal
+*.db-shm
